@@ -1,0 +1,53 @@
+# ============================================================================
+# Chat Health Check
+#
+# Sends one real message to the live `chat` Edge Function once a week and
+# FAILS if it doesn't answer. GitHub emails the repo owner when a scheduled
+# workflow fails, so a broken chat (retired Claude model, expired API key,
+# paused database, bad deploy) is noticed before a customer hits it.
+#
+# Cost: one chat request per week.
+#
+# If this fails with a "model ... not found / retired" message, the fix is:
+#   npx supabase secrets set CLAUDE_MODEL=<current-model-id>
+# Retirement dates: https://platform.claude.com/docs/en/about-claude/model-deprecations
+#
+# Uses the same repo secrets as keep_alive.yml:
+#   SUPABASE_URL, SUPABASE_ANON_KEY
+#
+# NOTE: like keep_alive.yml, this only runs from the default branch, and GitHub
+# disables scheduled workflows after 60 days with no repo commits.
+# ============================================================================
+name: Chat Health Check
+
+on:
+  schedule:
+    - cron: '0 14 * * 1' # Mondays 14:00 UTC (morning, US Eastern)
+  workflow_dispatch: {}
+
+jobs:
+  check_chat:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ask the chat function a question
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          STATUS=$(curl -sS -m 90 -o response.json -w "%{http_code}" -X POST \
+            "$SUPABASE_URL/functions/v1/chat" \
+            -H "apikey: $SUPABASE_ANON_KEY" \
+            -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+            -H "Content-Type: application/json" \
+            -d '{"message":"Health check: what areas do you serve?","history":[]}') || STATUS="000"
+          echo "Chat function status: $STATUS"
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::Chat function returned HTTP $STATUS: $(head -c 500 response.json 2>/dev/null)"
+            exit 1
+          fi
+          REPLY_LEN=$(jq -r '.reply // "" | length' response.json)
+          if [ "$REPLY_LEN" -lt 1 ]; then
+            echo "::error::Chat function returned no reply: $(head -c 500 response.json)"
+            exit 1
+          fi
+          echo "Chat replied with $REPLY_LEN characters."

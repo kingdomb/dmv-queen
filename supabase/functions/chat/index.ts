@@ -15,6 +15,15 @@ const PER_IP_PER_MIN = 6       // burst limit
 const PER_IP_PER_DAY = 30      // per-visitor daily cap
 const GLOBAL_PER_DAY = 1500    // hard ceiling across ALL IPs (cost backstop)
 
+// The model is a setting, not a code change. When Anthropic retires a model:
+//   npx supabase secrets set CLAUDE_MODEL=<new-id>
+// Retirement dates: https://platform.claude.com/docs/en/about-claude/model-deprecations
+const DEFAULT_MODEL = 'claude-sonnet-5'
+const MODEL = Deno.env.get('CLAUDE_MODEL')?.trim() || DEFAULT_MODEL
+// Thinking counts against this cap on current models, so leave headroom above
+// the short replies we actually want (length is steered by the system prompt).
+const MAX_TOKENS = 2000
+
 const anthropic = new Anthropic({ apiKey: Deno.env.get('ANTHROPIC_API_KEY')! })
 
 const json = (body: unknown, status = 200) =>
@@ -82,7 +91,16 @@ serve(async (req) => {
       return json({ reply: "You've reached today's chat limit. Please reach out through our contact form and we'll be glad to help!" })
     }
 
-    await supabase.from('request_logs').insert({ ip_address: clientIP, function_name: 'chat' })
+    // Count the request up front (so bursts can't slip past the limits), but
+    // remember the row so a failed model call can be un-counted below.
+    const { data: logRow } = await supabase
+      .from('request_logs')
+      .insert({ ip_address: clientIP, function_name: 'chat' })
+      .select('id')
+      .single()
+    const uncount = async () => {
+      if (logRow?.id) await supabase.from('request_logs').delete().eq('id', logRow.id)
+    }
 
     // ---- Fetch all context in parallel (incl. testimonials) ---------------
     const [
@@ -110,18 +128,41 @@ serve(async (req) => {
       profile, services, capabilities, limitations, clientFit, faqs, instructions, testimonials
     )
 
-    const response = await anthropic.messages.create({
-      model: 'claude-sonnet-5',
-      max_tokens: 500,
-      system: systemPrompt,
-      messages: [...history, { role: 'user', content: message }],
-    })
+    let response
+    try {
+      response = await anthropic.messages.create({
+        model: MODEL,
+        max_tokens: MAX_TOKENS,
+        system: systemPrompt,
+        messages: [...history, { role: 'user', content: message }],
+      })
+    } catch (err) {
+      // A failed model call shouldn't use up the visitor's daily limit.
+      await uncount().catch(() => {})
+      // API errors from the SDK carry the HTTP status (404 = unknown/retired model).
+      const status = typeof (err as any)?.status === 'number' ? (err as any).status as number : undefined
+      console.error(`chat: model call failed (model=${MODEL}, status=${status ?? 'n/a'}):`, err)
+      const detail = status === 404
+        ? `Model "${MODEL}" was not found — it may have been retired. Set the CLAUDE_MODEL secret to a current model.`
+        : (err as Error).message
+      return json({ error: detail, model: MODEL }, 502)
+    }
 
+    // The model declined the request (possible on newer models). Not an outage.
+    if (response.stop_reason === 'refusal') {
+      return json({ reply: "I'm not able to help with that one, but our team would be glad to! Please use the \"Get a Free Estimate\" button or text/call us." })
+    }
+
+    // Read only the text blocks — newer models can return a thinking block first.
     const reply = response.content
       .filter((b: any) => b.type === 'text')
       .map((b: any) => b.text)
       .join('\n')
       .trim()
+
+    if (!reply) {
+      console.error(`chat: empty reply (model=${MODEL}, stop_reason=${response.stop_reason})`)
+    }
 
     return json({ reply: reply || "Sorry, I didn't quite catch that — could you rephrase?" })
   } catch (error) {

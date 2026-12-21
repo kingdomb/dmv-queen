@@ -109,8 +109,19 @@ export default function ChatInterface({ isOpen, onClose, onRequestBooking }) {
         },
       });
       if (error) throw error;
+      if (!data?.reply) throw new Error('Chat function returned no reply');
       setMessages((prev) => [...prev, { role: 'assistant', content: data.reply }]);
-    } catch {
+    } catch (err) {
+      // Visitors get a friendly message; the real cause goes to the console so
+      // a broken chat can be diagnosed from the browser's dev tools.
+      let detail = err?.message;
+      try {
+        const body = await err?.context?.json?.();
+        if (body?.error) detail = body.error;
+      } catch {
+        // response body wasn't JSON — keep the generic message
+      }
+      console.error('Chat request failed:', detail);
       setMessages((prev) => [
         ...prev,
         {
